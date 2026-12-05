@@ -21,9 +21,19 @@ import {
   NavDrawer,
   DownloadModal,
 } from './components/Modals';
+import { AdminDashboard } from './components/AdminDashboard';
+
+function isAdminPath(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.location.pathname.startsWith('/admin') ||
+    window.location.hash === '#admin'
+  );
+}
 
 export default function App() {
   const [config, setConfig] = useState<SiteConfig>(() => loadSiteConfig());
+  const [adminView, setAdminView] = useState<boolean>(() => isAdminPath());
   const [navOpen, setNavOpen] = useState(false);
   const [downloadOpen, setDownloadOpen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
@@ -58,6 +68,10 @@ export default function App() {
 
     loadRemoteConfig();
 
+    const handlePopState = () => {
+      setAdminView(isAdminPath());
+    };
+
     const handleStorage = (event: StorageEvent) => {
       if (event.key === SITE_CONFIG_STORAGE_KEY) {
         setConfig(loadSiteConfig());
@@ -73,15 +87,24 @@ export default function App() {
       }
     };
 
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('hashchange', handlePopState);
     window.addEventListener('storage', handleStorage);
     window.addEventListener(CONFIG_UPDATED_EVENT, handleConfigUpdated);
 
     return () => {
       active = false;
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('hashchange', handlePopState);
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener(CONFIG_UPDATED_EVENT, handleConfigUpdated);
     };
   }, []);
+
+  const exitAdminDashboard = () => {
+    window.history.pushState({}, '', '/');
+    setAdminView(false);
+  };
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
@@ -96,6 +119,16 @@ export default function App() {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
+
+  if (adminView) {
+    return (
+      <AdminDashboard
+        config={config}
+        onConfigUpdated={(next) => setConfig(next)}
+        onExit={exitAdminDashboard}
+      />
+    );
+  }
 
   const visibleSocials = config.socialLinks.filter((s) => s.enabled);
   const safeDownloadUrl = sanitizeExternalUrl(config.hero.downloadUrl);
@@ -382,7 +415,7 @@ export default function App() {
                   key={social.id}
                   type="button"
                   onClick={() =>
-                    showToast(`${social.label} link is coming soon.`)
+                    showToast(`${social.label} link can be set in the Admin Social Links tab.`)
                   }
                   aria-label={social.label}
                   title={social.label}

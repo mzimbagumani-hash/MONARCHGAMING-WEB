@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type Request, type Response } from 'express';
@@ -11,13 +12,33 @@ import {
 import {
   getMainSiteConfig,
   getUploadedMedia,
+  saveMainSiteConfig,
+  saveUploadedMedia,
 } from './src/db/siteContent.ts';
+import {
+  requireAdminRole,
+  requireAuth,
+  type AuthRequest,
+} from './src/middleware/auth.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const IS_PROD = process.env.NODE_ENV === 'production';
 const ROOT_DIR = process.cwd();
 const DATA_DIR = path.resolve(ROOT_DIR, 'data');
 const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+
+const ALLOWED_MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': '.jpg',
+  'image/jpg': '.jpg',
+  'image/png': '.png',
+  'image/webp': '.webp',
+  'image/gif': '.gif',
+  'video/mp4': '.mp4',
+  'video/webm': '.webm',
+  'video/quicktime': '.mov',
+};
+
+const MAX_UPLOAD_BYTES = 30 * 1024 * 1024; // 30MB
 
 function normalizeConfig(input: Partial<SiteConfig>): SiteConfig {
   const d = DEFAULT_SITE_CONFIG;
@@ -248,6 +269,125 @@ async function startServer() {
 
     res.status(404).json({ error: 'Media not found' });
   });
+
+  // Protected: Verify current Firebase-authenticated Admin user
+  app.get(
+    '/api/admin/me',
+    requireAuth,
+    requireAdminRole,
+    (req: AuthRequest, res: Response) => {
+      res.json({
+        email: req.dbUser?.email || req.user?.email || '',
+        role: req.dbUser?.role || 'admin',
+      });
+    }
+  );
+
+  // Protected: Update full site configuration in Cloud SQL
+  app.put(
+    '/api/admin/config',
+    requireAuth,
+    requireAdminRole,
+    async (req: AuthRequest, res: Response) => {
+      if (!req.body || typeof req.body !== 'object') {
+        res.status(400).json({ error: 'Invalid configuration payload.' });
+        return;
+      }
+
+      if (Array.isArray(req.body.socialLinks)) {
+        for (const link of req.body.socialLinks) {
+          const raw = typeof link?.url === 'string' ? link.url.trim() : '';
+          if (raw && !sanitizeExternalUrl(raw)) {
+            res.status(400).json({
+              error: `Social link for "${String(link?.label || link?.id || 'channel')}" must start with http:// or https://`,
+            });
+            return;
+          }
+        }
+      }
+
+      try {
+        const normalized = normalizeConfig(req.body as Partial<SiteConfig>);
+        const saved = await saveMainSiteConfig(normalized, req.dbUser?.id);
+        res.json(saved);
+      } catch (error) {
+        console.error('Failed to save site config to Cloud SQL:', error);
+        res.status(500).json({ error: 'Failed to save configuration.' });
+      }
+    }
+  );
+
+  // Protected: Reset site config to defaults in Cloud SQL
+  app.post(
+    '/api/admin/reset',
+    requireAuth,
+    requireAdminRole,
+    async (req: AuthRequest, res: Response) => {
+      try {
+        const fresh = structuredClone(DEFAULT_SITE_CONFIG);
+        fresh.updatedAt = new Date().toISOString();
+        const saved = await saveMainSiteConfig(fresh, req.dbUser?.id);
+        res.json(saved);
+      } catch (error) {
+        console.error('Failed to reset site config in Cloud SQL:', error);
+        res.status(500).json({ error: 'Failed to reset configuration.' });
+      }
+    }
+  );
+
+  // Protected: Upload photo or video for profile cards to Cloud SQL
+  app.post(
+    '/api/admin/upload',
+    requireAuth,
+    requireAdminRole,
+    async (req: AuthRequest, res: Response) => {
+      const mimeType = String(req.body?.mimeType || '').toLowerCase().trim();
+      const dataBase64 = String(req.body?.dataBase64 || '');
+
+      const ext = ALLOWED_MIME_TO_EXT[mimeType];
+      if (!ext) {
+        res.status(400).json({
+          error: 'Unsupported file type. Allowed: JPG, PNG, WEBP, GIF, MP4, WEBM, MOV.',
+        });
+        return;
+      }
+
+      if (!dataBase64) {
+        res.status(400).json({ error: 'Missing media payload.' });
+        return;
+      }
+
+      const commaIdx = dataBase64.indexOf(',');
+      const cleanB64 = commaIdx !== -1 ? dataBase64.slice(commaIdx + 1) : dataBase64;
+      const buffer = Buffer.from(cleanB64, 'base64');
+
+      if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+        res.status(400).json({ error: 'Media file must be between 1 byte and 30 MB.' });
+        return;
+      }
+
+      const safeFilename = `${crypto.randomUUID()}${ext}`;
+      try {
+        await saveUploadedMedia({
+          mediaKey: safeFilename,
+          mimeType,
+          base64Data: cleanB64,
+          bytes: buffer.length,
+          uploadedByUserId: req.dbUser?.id,
+        });
+
+        const mediaType = mimeType.startsWith('video/') ? 'video' : 'image';
+        res.json({
+          mediaUrl: `/api/media/${safeFilename}`,
+          mediaType,
+          bytes: buffer.length,
+        });
+      } catch (error) {
+        console.error('Failed to store uploaded media in Cloud SQL:', error);
+        res.status(500).json({ error: 'Failed to store uploaded media.' });
+      }
+    }
+  );
 
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');

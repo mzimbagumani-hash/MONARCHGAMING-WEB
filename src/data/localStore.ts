@@ -6,11 +6,20 @@ import {
   type SiteConfig,
 } from './gamingData';
 
+export const ADMIN_EMAIL = 'monarchgaming5612@gmail.com';
 export const SITE_CONFIG_STORAGE_KEY = 'monarch_gaming_site_config_v1';
+export const ADMIN_AUTH_STORAGE_KEY = 'monarch_gaming_admin_auth_v1';
 export const CONFIG_UPDATED_EVENT = 'monarch:config-updated';
 
 const IDB_NAME = 'monarch_gaming_media_db';
 const IDB_STORE = 'media_blobs';
+
+interface StoredAdminAuth {
+  email: string;
+  salt: string;
+  passwordHash: string;
+  claimedAt: string;
+}
 
 function bytesToHex(bytes: Uint8Array): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
@@ -26,6 +35,158 @@ function generateUuid(): string {
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
   const hex = bytesToHex(bytes);
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function fallbackSaltedHash(password: string, saltHex: string): string {
+  // Portable iterated FNV-1a + mixing fallback when crypto.subtle is unavailable (non-HTTPS)
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  const input = `${saltHex}:${password}:${saltHex}`;
+  for (let round = 0; round < 2048; round += 1) {
+    for (let i = 0; i < input.length; i += 1) {
+      const ch = input.charCodeAt(i);
+      h1 ^= ch ^ (round & 0xff);
+      h1 = Math.imul(h1, 0x01000193) >>> 0;
+      h2 ^= ch + ((h1 >>> 5) | (h1 << 27));
+      h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    }
+  }
+  return `${h1.toString(16).padStart(8, '0')}${h2.toString(16).padStart(8, '0')}`;
+}
+
+async function derivePasswordHash(password: string, saltHex: string): Promise<string> {
+  if (typeof window !== 'undefined' && window.crypto?.subtle) {
+    const encoder = new TextEncoder();
+    const keyMaterial = await window.crypto.subtle.importKey(
+      'raw',
+      encoder.encode(password),
+      'PBKDF2',
+      false,
+      ['deriveBits']
+    );
+    const derivedBits = await window.crypto.subtle.deriveBits(
+      {
+        name: 'PBKDF2',
+        salt: encoder.encode(saltHex),
+        iterations: 100_000,
+        hash: 'SHA-256',
+      },
+      keyMaterial,
+      256
+    );
+    return bytesToHex(new Uint8Array(derivedBits));
+  }
+  return fallbackSaltedHash(password, saltHex);
+}
+
+function readStoredAdminAuth(): StoredAdminAuth | null {
+  try {
+    const raw = window.localStorage.getItem(ADMIN_AUTH_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredAdminAuth>;
+    if (
+      parsed &&
+      typeof parsed.email === 'string' &&
+      parsed.email.toLowerCase() === ADMIN_EMAIL &&
+      typeof parsed.salt === 'string' &&
+      typeof parsed.passwordHash === 'string'
+    ) {
+      return {
+        email: ADMIN_EMAIL,
+        salt: parsed.salt,
+        passwordHash: parsed.passwordHash,
+        claimedAt: String(parsed.claimedAt || ''),
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function getLocalAdminAuthStatus(): {
+  needsSetup: boolean;
+  configuredEmail: string;
+} {
+  const stored = readStoredAdminAuth();
+  return {
+    needsSetup: !stored,
+    configuredEmail: ADMIN_EMAIL,
+  };
+}
+
+export async function claimLocalAdminAccess(
+  email: string,
+  password: string
+): Promise<{ ok: true; email: string } | { ok: false; error: string }> {
+  const existing = readStoredAdminAuth();
+  if (existing) {
+    return { ok: false, error: 'Admin access has already been configured.' };
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || !normalizedEmail.includes('@')) {
+    return { ok: false, error: 'Please enter a valid admin email address.' };
+  }
+  if (normalizedEmail !== ADMIN_EMAIL) {
+    return {
+      ok: false,
+      error: `Admin setup is restricted to ${ADMIN_EMAIL}.`,
+    };
+  }
+  if (password.length < 8) {
+    return { ok: false, error: 'Password must be at least 8 characters.' };
+  }
+
+  const saltBytes = new Uint8Array(16);
+  crypto.getRandomValues(saltBytes);
+  const salt = bytesToHex(saltBytes);
+  const passwordHash = await derivePasswordHash(password, salt);
+
+  const record: StoredAdminAuth = {
+    email: ADMIN_EMAIL,
+    salt,
+    passwordHash,
+    claimedAt: new Date().toISOString(),
+  };
+
+  window.localStorage.setItem(ADMIN_AUTH_STORAGE_KEY, JSON.stringify(record));
+  return { ok: true, email: ADMIN_EMAIL };
+}
+
+export async function loginLocalAdmin(
+  email: string,
+  password: string
+): Promise<{ ok: true; email: string } | { ok: false; error: string }> {
+  const stored = readStoredAdminAuth();
+  if (!stored) {
+    return { ok: false, error: 'Initial admin setup is required first.' };
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  if (!normalizedEmail || !password) {
+    return { ok: false, error: 'Email and password are required.' };
+  }
+
+  if (!constantTimeEqual(normalizedEmail, stored.email)) {
+    return { ok: false, error: 'Invalid admin email or password.' };
+  }
+
+  const candidateHash = await derivePasswordHash(password, stored.salt);
+  if (!constantTimeEqual(candidateHash, stored.passwordHash)) {
+    return { ok: false, error: 'Invalid admin email or password.' };
+  }
+
+  return { ok: true, email: stored.email };
 }
 
 export function normalizeSiteConfig(input: Partial<SiteConfig>): SiteConfig {
